@@ -1,7 +1,7 @@
 // Windows: global key watcher (nothing is stored) and installed keyboard layouts.
 use std::{collections::HashSet, ptr::null_mut, sync::{mpsc, Mutex, OnceLock}};
 use windows_sys::Win32::{Globalization::*, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
-use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE}, System::{Diagnostics::ToolHelp::*, Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE}}};
+use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE}, System::{Diagnostics::ToolHelp::*, Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE}}};
 
 static TX: OnceLock<Mutex<(mpsc::Sender<u32>, HashSet<u32>)>> = OnceLock::new();
 
@@ -62,11 +62,19 @@ pub fn legend(layout: isize, scan: u32) -> Option<String> {
 }
 
 /// Process ids of the SteelSeries programs that would override the lights.
-pub fn steelseries() -> Vec<u32> { processes(&["steelseriesgg.exe", "steelseriesggclient.exe", "steelseriesengine.exe", "steelseriesprism.exe"]) }
+pub fn steelseries() -> Vec<u32> {
+    processes(&["steelseriesgg.exe", "steelseriesggclient.exe", "steelseriesengine.exe", "steelseriesprism.exe"])
+}
 
-/// Other running copies of this tool.
-pub fn others() -> Vec<u32> { processes(&["msi_rgb_tool.exe"]).into_iter().filter(|&id| id != std::process::id()).collect() }
+/// Ends other running copies of this tool: each would send its own colors. False if one is left.
+pub fn close_other_copies() -> bool {
+    let Some(name) = std::env::current_exe().ok().and_then(|p| Some(p.file_name()?.to_string_lossy().to_lowercase())) else { return true };
+    let mut others = processes(&[&name]);
+    others.retain(|&id| id != std::process::id());
+    kill(&others)
+}
 
+/// Process ids of the programs with one of these (lowercase) file names.
 fn processes(names: &[&str]) -> Vec<u32> {
     let mut ids = Vec::new();
     unsafe {
@@ -85,27 +93,13 @@ fn processes(names: &[&str]) -> Vec<u32> {
     ids
 }
 
-/// Ends those processes. False if Windows refused for any of them.
+/// Ends those processes and waits until they are gone. False if Windows refused for any of them.
 pub fn kill(ids: &[u32]) -> bool {
     ids.iter().fold(true, |all, &id| unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, id);
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, id);
         if h.is_null() { return false; }
-        let ok = TerminateProcess(h, 0) != 0;
+        let ok = TerminateProcess(h, 0) != 0 && WaitForSingleObject(h, 2000) == 0;
         CloseHandle(h);
         all && ok
     })
-}
-
-/// "Start with Windows": a per-user Run entry, no admin rights needed.
-const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-fn reg(args: &[&str]) -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg").args(args).creation_flags(0x0800_0000 /* no console window */).status().is_ok_and(|s| s.success())
-}
-pub fn startup() -> bool { reg(&["query", RUN, "/v", "MSI_RGB_Tool"]) }
-pub fn set_startup(on: bool) -> bool {
-    if !on { return reg(&["delete", RUN, "/v", "MSI_RGB_Tool", "/f"]); }
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let command = format!("\"{}\" --background", exe.display());
-    reg(&["add", RUN, "/v", "MSI_RGB_Tool", "/t", "REG_SZ", "/d", &command, "/f"])
 }

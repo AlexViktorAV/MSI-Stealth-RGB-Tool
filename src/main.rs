@@ -16,9 +16,9 @@ fn snap(v: f32) -> f32 { (v / GRID).round() * GRID }
 struct Key { code: u32, name: String, x: f32, y: f32, w: f32, h: f32, paint: Option<Rgb>, breathe: bool, locked: bool }
 
 #[derive(Serialize, Deserialize, PartialEq, Clone, Copy)]
-enum Anim { None, #[serde(alias = "Horizontal", alias = "Vertical")] Breathe, Droplets, Plasma, Fire, Rain, Stars, Scanner }
+enum Anim { None, #[serde(alias = "Horizontal", alias = "Vertical")] Breathe, Droplets }
 #[derive(Serialize, Deserialize, PartialEq, Clone, Copy)]
-enum Press { Off, OnlyKey, Glow, Ripple, Cross }
+enum Press { Off, OnlyKey, Glow, Ripple }
 /// One pad or the lid logo. Unless `own` is set, it follows the keyboard.
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(default)]
@@ -30,24 +30,7 @@ impl Default for Zone {
 enum ZoneAnim { Static, Breathe, Cycle }
 /// Which of Pad L, Pad M, Pad R, Logo a code stands for.
 fn zone(code: u32) -> Option<usize> { (0x2000..0x2004).contains(&code).then(|| (code - 0x2000) as usize) }
-
-#[derive(Serialize, Deserialize, PartialEq, Clone, Copy)]
-enum Mode { Custom, White, Lol, Cs2 }
-/// Default binds as scan codes, i.e. key positions, so they also fit QWERTZ.
-fn game_keys(cs: bool) -> Vec<(u32, Rgb)> {
-    let groups: &[(&[u32], Rgb)] = if cs {
-        &[(&[0x11, 0x1E, 0x1F, 0x20], [255, 40, 0]), (&[0x39, 0x1D, 0x2A], [255, 180, 0]), // move, jump, crouch, walk
-          (&[2, 3, 4, 5, 6], [0, 255, 60]), (&[7, 8, 9, 10, 11], [0, 120, 40]), // weapons, grenades
-          (&[0x10, 0x12, 0x13, 0x21, 0x22], [0, 180, 255]), // Q E R F G
-          (&[0x14, 0x2C, 0x2D, 0x2E, 0x2F], [160, 60, 255]), (&[0x01, 0x0F, 0x15, 0x16, 0x30], [255, 255, 255])] // T Z X C V; Esc Tab Y U B
-    } else {
-        &[(&[0x10, 0x11, 0x12, 0x13], [0, 180, 255]), (&[0x20, 0x21], [255, 200, 0]), // QWER, summoners
-          (&[2, 3, 4, 5, 6, 7, 8], [0, 255, 60]), (&[0x1E, 0x1F, 0x23], [255, 90, 0]), // items, attack move / stop / hold
-          (&[0x22, 0x2F], [255, 0, 0]), (&[0x1D, 0x2A, 0x38], [160, 60, 255]), // pings, modifiers
-          (&[0x01, 0x0F, 0x15, 0x19, 0x1C, 0x30, 0x39], [255, 255, 255])] // Esc Tab Y P Enter B Space
-    };
-    groups.iter().flat_map(|&(keys, color)| keys.iter().map(move |&k| (k, color))).collect()
-}
+const RIPPLE_SPEED: f32 = 10.0; // key units per second
 
 #[derive(PartialEq, Clone, Copy)]
 enum Output { Off, Red, Green, Blue, Preview, Zone }
@@ -63,7 +46,6 @@ struct Cfg {
     anim: Anim, dir: u8, split: bool, split_at: f32, anim_speed: f32, linear: bool, anim_painted: bool, press: Press, fx: Rgb,
     ripple_reach: f32, sleep: bool, strokes: u32, fade_in: f32, hold: f32, fade_out: f32,
     zones: [Zone; 4],
-    mode: Mode, white: Rgb, white_numpad: bool, games: [Vec<(u32, Rgb)>; 2],
 }
 impl Default for Cfg {
     fn default() -> Self {
@@ -71,8 +53,7 @@ impl Default for Cfg {
             rows: [[255, 0, 60], [255, 120, 0], [255, 220, 0], [0, 220, 90], [0, 140, 255], [150, 60, 255]],
             numpad_own: false, numpad: [0, 220, 220], angle: 0.0, spread: 1.0, drift: 0.05, skip_from: 0.25, skip_width: 0.0,
             anim: Anim::None, dir: 0, split: false, split_at: 0.5, anim_speed: 0.5, linear: false, anim_painted: false, press: Press::Off, fx: [255; 3],
-            ripple_reach: 15.0, sleep: false, strokes: 1, fade_in: 0.5, hold: 5.0, fade_out: 2.0, zones: [Zone::default(); 4],
-            mode: Mode::Custom, white: [255; 3], white_numpad: true, games: [game_keys(false), game_keys(true)] }
+            ripple_reach: 15.0, sleep: false, strokes: 1, fade_in: 0.5, hold: 5.0, fade_out: 2.0, zones: [Zone::default(); 4] }
     }
 }
 
@@ -183,7 +164,7 @@ impl Logo {
     /// A white mask of the given pixel height, so the light color can tint it.
     fn mask(&mut self, ctx: &egui::Context, height: u32) -> Option<egui::TextureHandle> {
         use resvg::tiny_skia;
-        // the window redraws on every resize step: render the SVG again only when the size doubles or halves
+        // Windows redraws during every resize step, so the SVG is only rendered again when the size doubles or halves
         let height = height.next_power_of_two().clamp(128, 1024);
         if self.tex.as_ref().map(|t| t.size()[1] as u32) != Some(height) {
             let size = self.tree.size();
@@ -200,8 +181,6 @@ impl Logo {
 }
 
 struct App {
-    autostart: bool,
-    tab: usize,
     logo: Option<Logo>,
     found: Vec<lights::Found>, link: Option<lights::Link>, output: Output, zone: u8, light_msg: String, // never saved: off at every start
     steelseries: Vec<u32>, next_check: f64, kill_failed: bool,
@@ -240,7 +219,7 @@ impl App {
             c.version = 4;
         }
         let logo = std::fs::read(logo_file()).ok().and_then(|d| Logo::parse(&d).ok()).or_else(|| Logo::parse(LOGO).ok());
-        App { autostart: { let on = win::startup(); if on { win::set_startup(true); } on }, tab: 0, steelseries: Vec::new(), next_check: 0.0, kill_failed: false, found: lights::scan(), link: None, output: Output::Off, zone: 0, light_msg: String::new(), logo, c, tool: Tool::Paint, color: [255; 3], paint_breathes: false, rx: win::watch(), installed: win::layouts(),
+        App { steelseries: Vec::new(), next_check: 0.0, kill_failed: false, found: lights::scan(), link: None, output: Output::Off, zone: 0, light_msg: String::new(), logo, c, tool: Tool::Paint, color: [255; 3], paint_breathes: false, rx: win::watch(), installed: win::layouts(),
             pressed: Default::default(), ripples: Vec::new(), last: -1e9, awake: 0.0, count: 0, next_drop: 0.0, seed: 7,
             sel: Vec::new(), marquee: None, grab: None, sizes: Default::default(), unmapped: None, rebind: false, status: String::new(), undo: Vec::new(), redo: Vec::new(), now: String::new(), step: 0, before: None }
     }
@@ -262,48 +241,13 @@ impl App {
 
     fn envelope(&self, age: f64) -> f32 { (1.0 - (age as f32 - self.c.hold) / self.c.fade_out).clamp(0.0, 1.0).powi(2) }
 
-    fn ripple(&self, mut out: Rgb, p: Pos2, t: f64, cross: bool) -> Rgb {
+    fn ripple(&self, mut out: Rgb, p: Pos2, t: f64) -> Rgb {
         for &(pos, start) in &self.ripples {
-            if cross && (p.x - pos.x).abs() > 0.6 && (p.y - pos.y).abs() > 0.5 { continue; }
-            let travelled = (t - start) as f32 * 10.0; // the ring moves 10 keys per second
+            let travelled = (t - start) as f32 * RIPPLE_SPEED;
             let off = p.distance(pos) - travelled;
-            out = mix(out, self.c.fx, (-off * off).exp() * (1.0 - (travelled / self.c.ripple_reach).powi(3)).max(0.0));
+            out = mix(out, self.c.fx, (-off * off).exp() * (1.0 - travelled / self.c.ripple_reach));
         }
         out
-    }
-
-    /// The animations that depend on where a light is.
-    fn pattern(&self, base: Rgb, p: Pos2, t: f64) -> Rgb {
-        let s = (t * self.c.anim_speed as f64) as f32;
-        let hash = |v: f32| ((v * 12.9898).sin() * 43758.547).rem_euclid(1.0);
-        match self.c.anim {
-            Anim::Plasma => {
-                let v = (p.x * 0.45 + s * 2.0).sin() + (p.y * 0.8 - s * 1.3).sin() + ((p.x + p.y) * 0.3 + s).sin();
-                let h = 0.55 + v * 0.11; // green through blue to violet
-                let c = Color32::from(Hsva::new(h.rem_euclid(1.0), 1.0, 1.0, 1.0));
-                [c.r(), c.g(), c.b()]
-            }
-            Anim::Fire => {
-                let flicker = (p.x * 1.7 + s * 7.0).sin() * (p.x * 0.6 - s * 4.3).sin() + (p.y * 2.3 + s * 9.0).sin() * 0.4;
-                let heat = (p.y / H * 0.9 + flicker * 0.3).clamp(0.0, 1.0);
-                mix(mix([60, 0, 0], [255, 40, 0], (heat * 2.0).min(1.0)), [255, 200, 0], (heat * 2.0 - 1.0).max(0.0))
-            }
-            Anim::Rain => {
-                let col = hash(p.x.floor());
-                let d = (s * (4.0 + col * 5.0) + col * 40.0).rem_euclid(H + 6.0) - p.y;
-                if (0.0..0.8).contains(&d) { [190, 255, 190] } else { mix([0, 12, 0], [0, 255, 60], if d > 0.0 { (1.0 - d / 4.5).max(0.0) } else { 0.0 }) }
-            }
-            Anim::Stars => {
-                let h = hash(p.x + p.y * 31.0);
-                let spark = (1.0 - ((s * 0.4 + h * 7.0).fract() - 0.5).abs() * 9.0).max(0.0);
-                mix(mix([0; 3], base, 0.15), self.c.fx, spark)
-            }
-            Anim::Scanner => {
-                let x = (1.0 - ((s * 0.5).fract() * 2.0 - 1.0).abs()) * W;
-                mix([0; 3], base, 0.05 + 0.95 * (-((p.x - x) / 1.5).powi(2)).exp())
-            }
-            _ => base,
-        }
     }
 
     /// Brightness under "dark until typing".
@@ -325,7 +269,7 @@ impl App {
             Press::Off => {}
             Press::OnlyKey => out = mix([0; 3], out, typed),
             Press::Glow => out = mix(out, self.c.fx, typed),
-            Press::Ripple | Press::Cross => out = self.ripple(out, p, t, z.press == Press::Cross),
+            Press::Ripple => out = self.ripple(out, p, t),
         }
         if z.sleep { out = mix([0; 3], out, self.awake_level(t)); }
         out
@@ -336,11 +280,6 @@ impl App {
         let p = center(k);
         if let Some(z) = zone(k.code).map(|i| c.zones[i]).filter(|z| z.own) { return self.zone_color(z, p, t); }
         let numpad = matches!(k.code, 0x37 | 0x47..=0x53 | 0x11C | 0x135 | 0x145);
-        match c.mode {
-            Mode::Custom => {}
-            Mode::White => return if numpad && !c.white_numpad { [0; 3] } else { c.white },
-            m => return c.games[(m == Mode::Cs2) as usize].iter().find(|g| g.0 == k.code).map_or([0; 3], |g| g.1),
-        }
         let mut out = if let Some(col) = k.paint { col }
             else if numpad && c.numpad_own { c.numpad }
             else if c.gradient && !k.locked {
@@ -359,32 +298,21 @@ impl App {
         let mut off = match c.dir { 0 => 0.0, 1 | 2 => p.x / W, _ => p.y / H };
         if c.dir != 0 { if c.split { off = (off - c.split_at).abs(); } if c.dir % 2 == 0 { off = -off; } }
         let level = if k.paint.is_some() && k.breathe { wave(off) } else if k.paint.is_some() && !c.anim_painted { 1.0 } else {
-            match c.anim { Anim::Breathe => wave(off), Anim::Droplets => 0.2, _ => 1.0 }
+            match c.anim { Anim::Breathe => wave(off), Anim::Droplets => 0.2, Anim::None => 1.0 }
         };
         out = mix([0; 3], out, level);
-        if k.paint.is_none() || (c.anim_painted && !k.breathe) { out = self.pattern(out, p, t); }
         match c.press {
             Press::OnlyKey => out = mix([0; 3], out, self.pressed.get(&k.code).map_or(0.0, |&s| self.envelope(t - s))),
             Press::Glow => out = mix(out, c.fx, self.pressed.get(&k.code).map_or(0.0, |&s| self.envelope(t - s))),
             _ => {}
         }
-        if matches!(c.press, Press::Ripple | Press::Cross) || c.anim == Anim::Droplets {
-            out = self.ripple(out, p, t, c.press == Press::Cross);
+        if c.press == Press::Ripple || c.anim == Anim::Droplets {
+            out = self.ripple(out, p, t);
         }
         if c.sleep {
             out = mix([0; 3], out, self.awake_level(t));
         }
         out
-    }
-
-    /// Droplets appear and old ripples go.
-    fn animate(&mut self, t: f64) {
-        if self.c.anim == Anim::Droplets && t >= self.next_drop && !self.c.keys.is_empty() {
-            self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5;
-            self.ripples.push((center(&self.c.keys[self.seed as usize % self.c.keys.len()]), t));
-            self.next_drop = t + 0.3 / self.c.anim_speed as f64;
-        }
-        self.ripples.retain(|r| t - r.1 < self.c.ripple_reach as f64 / 10.0);
     }
 
     /// Hands the current colors to the sending thread.
@@ -410,174 +338,44 @@ impl App {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Lights");
+        for f in &self.found { ui.label(&f.info); }
         let usable = self.found.iter().any(|f| f.kind.is_some());
-        ui.horizontal(|ui| {
-            ui.strong("Laptop lights");
-            ui.add_enabled_ui(usable, |ui| for (v, n) in [(Output::Off, "Off"), (Output::Preview, "On")] {
+        if !usable { ui.label("No supported light controller found, so nothing is sent."); }
+        ui.add_enabled_ui(usable, |ui| ui.horizontal(|ui| {
+            for (v, n) in [(Output::Off, "Off"), (Output::Red, "Test red"), (Output::Green, "Test green"), (Output::Blue, "Test blue"), (Output::Preview, "Show preview"), (Output::Zone, "Find bar zone")] {
                 if ui.selectable_value(&mut self.output, v, n).clicked() { (self.light_msg, self.link) = (String::new(), None); }
-            });
-        });
-        if self.output == Output::Preview { ui.label("Closing the window keeps the lights running."); }
-        if !usable { ui.label("No supported light controller found (see Setup)."); }
-        if !self.light_msg.is_empty() { ui.label(&self.light_msg); }
+            }
+        }));
+        if self.output == Output::Zone { ui.add(egui::Slider::new(&mut self.zone, 0..=5).text("zone lit white")); }
+        if ui.button("Rescan").clicked() { (self.output, self.link, self.found) = (Output::Off, None, lights::scan()); }
+        ui.label(&self.light_msg);
+        ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                let r = serde_json::to_string(&self.c).map_err(|e| e.to_string()).and_then(|s| std::fs::write(file(), s).map_err(|e| e.to_string()));
-                self.status = r.map_or_else(|e| e, |_| "Saved".into());
-            }
-            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).clicked() { self.step = -1; }
-            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).clicked() { self.step = 1; }
-            ui.label(&self.status);
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked() { self.step = -1; }
+            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo (Ctrl+Y)")).clicked() { self.step = 1; }
         });
-        if ui.checkbox(&mut self.autostart, "Start with Windows").changed() && !win::set_startup(self.autostart) {
-            self.autostart = !self.autostart;
-            self.status = "Windows did not save that".into();
-        }
-        ui.separator();
-        ui.horizontal(|ui| for (i, n) in ["Look", "Typing", "Pads & logo", "Setup"].into_iter().enumerate() {
-            if ui.selectable_value(&mut self.tab, i, n).clicked() {
-                self.tool = if i == 1 { Tool::Press } else { Tool::Paint };
-                self.sel.clear();
-            }
+        ui.horizontal(|ui| {
+            for (v, n) in [(Tool::Paint, "Paint"), (Tool::Lock, "Lock"), (Tool::Erase, "Erase"), (Tool::Press, "Press"), (Tool::Layout, "Edit layout")] { ui.selectable_value(&mut self.tool, v, n); }
         });
+        ui.horizontal(|ui| { ui.color_edit_button_srgb(&mut self.color); ui.checkbox(&mut self.paint_breathes, "painted keys breathe"); });
         ui.separator();
-        match self.tab { 0 => self.look_tab(ui), 1 => self.typing_tab(ui), 2 => self.zones_tab(ui), _ => self.setup_tab(ui) }
-        ui.separator();
-        let marked: Vec<String> = self.c.keys.iter().filter(|k| k.paint.is_some() || k.locked).map(|k| label(self.c.legend, k)).collect();
-        if !marked.is_empty() {
-            let more = if marked.len() > 8 { " …" } else { "" };
-            ui.label(format!("Painted keys: {}{more}", marked[..marked.len().min(8)].join(", ")));
-            if ui.button("Clear painted keys").clicked() { for k in &mut self.c.keys { (k.paint, k.breathe, k.locked) = (None, false, false); } }
-        }
-        if ui.button("Reset all looks to default").on_hover_text("Keeps your key layout and legends. Undo brings your settings back.").clicked() {
-            let mut keys = self.c.keys.clone();
-            for k in &mut keys { (k.paint, k.breathe, k.locked) = (None, false, false); }
-            self.c = Cfg { keys, legend: self.c.legend, iso: self.c.iso, ..Cfg::default() };
-        }
-    }
-
-    fn look_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Look");
-        let c = &mut self.c;
-        // the number is the scroll speed for plain colors, else the animation speed
-        ui.horizontal_wrapped(|ui| for (n, mode, anim, v) in [("My colors", Mode::Custom, Anim::None, 0.0), ("Rainbow wave", Mode::Custom, Anim::None, 0.25), ("White", Mode::White, Anim::None, 0.0),
-            ("Breathing / wave", Mode::Custom, Anim::Breathe, 0.25), ("Droplets", Mode::Custom, Anim::Droplets, 0.5), ("Aurora", Mode::Custom, Anim::Plasma, 0.4), ("Fire", Mode::Custom, Anim::Fire, 1.0),
-            ("Matrix rain", Mode::Custom, Anim::Rain, 0.8), ("Twinkle", Mode::Custom, Anim::Stars, 0.5), ("Scanner", Mode::Custom, Anim::Scanner, 0.6), ("League of Legends", Mode::Lol, Anim::None, 0.0), ("CS2", Mode::Cs2, Anim::None, 0.0)] {
-            let on = c.mode == mode && (mode != Mode::Custom || c.anim == anim && (anim != Anim::None || (c.gradient && c.drift > 0.0) == (v > 0.0)));
-            if ui.selectable_label(on, n).clicked() && !on {
-                c.mode = mode;
-                if mode == Mode::Custom {
-                    c.anim = anim;
-                    if anim == Anim::None { c.drift = v; c.gradient |= v > 0.0; } else { c.anim_speed = v; c.dir = 0; }
+        ui.heading("Layout");
+        ui.label("Drop an SVG file onto the window to replace the logo.");
+        let current = match self.c.legend { 0 => "QWERTY (US)".into(), 1 => "QWERTZ (DE/AT)".into(), h => self.installed.iter().find(|l| l.0 == h).map_or("?".into(), |l| l.1.clone()) };
+        egui::ComboBox::from_label("legends").selected_text(current).show_ui(ui, |ui| {
+            ui.selectable_value(&mut self.c.legend, 0, "QWERTY (US)");
+            ui.selectable_value(&mut self.c.legend, 1, "QWERTZ (DE/AT)");
+            for (h, n) in &self.installed { ui.selectable_value(&mut self.c.legend, *h, n); }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Reset shape:");
+            for (de, n) in [(false, "US"), (true, "Stealth 18 DE")] {
+                if ui.button(n).clicked() {
+                    self.c.use_layout(de); self.sel.clear();
                 }
             }
         });
-        ui.separator();
-        match c.mode {
-            Mode::Custom => {}
-            Mode::White => {
-                ui.horizontal(|ui| { ui.label("Tone"); ui.color_edit_button_srgb(&mut c.white); });
-                ui.checkbox(&mut c.white_numpad, "numpad lit too");
-                return;
-            }
-            mode => {
-                ui.label("Only the game's keys are lit. Click keys on the left to add, recolor or erase them.");
-                if self.tool != Tool::Erase { self.tool = Tool::Paint; }
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tool, Tool::Paint, "Paint");
-                    ui.selectable_value(&mut self.tool, Tool::Erase, "Erase");
-                    ui.color_edit_button_srgb(&mut self.color);
-                });
-                let cs = mode == Mode::Cs2;
-                if ui.button("Reset to default keys").clicked() { c.games[cs as usize] = game_keys(cs); }
-                return;
-            }
-        }
-        let breathing = c.anim == Anim::Breathe || c.keys.iter().any(|k| k.paint.is_some() && k.breathe);
-        if c.anim != Anim::None || breathing { ui.add(egui::Slider::new(&mut c.anim_speed, 0.1..=3.0).text("speed")); }
-        if breathing {
-            ui.horizontal(|ui| {
-                ui.label("Moves");
-                let arrows = if c.split { ["⬅➡", "➡⬅", "⬆⬇", "⬇⬆"] } else { ["➡", "⬅", "⬇", "⬆"] };
-                ui.selectable_value(&mut c.dir, 0, "in place");
-                for (i, a) in arrows.iter().enumerate() { ui.selectable_value(&mut c.dir, i as u8 + 1, *a); }
-            });
-            if c.dir != 0 { ui.checkbox(&mut c.split, "from / to a split line"); if c.split { ui.add(egui::Slider::new(&mut c.split_at, 0.0..=1.0).text("split position")); } }
-            ui.checkbox(&mut c.linear, "even (linear) fade");
-        }
-        if matches!(c.anim, Anim::Droplets | Anim::Stars) { ui.horizontal(|ui| { ui.label("Drop / star color"); ui.color_edit_button_srgb(&mut c.fx); }); }
-        if c.anim != Anim::None && c.keys.iter().any(|k| k.paint.is_some()) { ui.checkbox(&mut c.anim_painted, "also animate painted keys"); }
-        ui.heading("Base colors");
-        if matches!(c.anim, Anim::Plasma | Anim::Fire | Anim::Rain) { ui.label("This animation brings its own colors."); return; }
-        ui.horizontal(|ui| { ui.selectable_value(&mut c.gradient, true, "Rainbow gradient"); ui.selectable_value(&mut c.gradient, false, "One color per row"); });
-        if c.gradient {
-            ui.add(egui::Slider::new(&mut c.angle, 0.0..=90.0).text("tilt (0 = across, 90 = down)"));
-            ui.add(egui::Slider::new(&mut c.spread, 0.0..=3.0).text("rainbow repeats"));
-            ui.add(egui::Slider::new(&mut c.drift, 0.0..=1.0).text("scroll speed"));
-            egui::CollapsingHeader::new("Leave out some colors").show(ui, |ui| {
-                ui.add(egui::Slider::new(&mut c.skip_width, 0.0..=0.9).text("how much"));
-                ui.add(egui::Slider::new(&mut c.skip_from, 0.0..=1.0).text("starting at hue"));
-            });
-        }
-        if !c.gradient || c.keys.iter().any(|k| k.locked) { ui.horizontal(|ui| { ui.label("Rows"); for r in &mut c.rows { ui.color_edit_button_srgb(r); } }); }
-        ui.horizontal(|ui| { ui.checkbox(&mut c.numpad_own, "Separate numpad color"); if c.numpad_own { ui.color_edit_button_srgb(&mut c.numpad); } });
-        ui.separator();
-        ui.heading("Paint keys");
-        ui.horizontal(|ui| for (v, n) in [(Tool::Paint, "Paint"), (Tool::Erase, "Erase"), (Tool::Lock, "Use row color")] { ui.selectable_value(&mut self.tool, v, n); });
-        if self.tool == Tool::Paint { ui.horizontal(|ui| { ui.color_edit_button_srgb(&mut self.color); ui.checkbox(&mut self.paint_breathes, "painted keys breathe"); }); }
-    }
-
-    fn typing_tab(&mut self, ui: &mut egui::Ui) {
-        let c = &mut self.c;
-        if c.mode != Mode::Custom { ui.label("Typing effects are off while White or a game look is selected."); return; }
-        ui.heading("When you press a key");
-        for (v, n) in [(Press::Off, "Nothing"), (Press::OnlyKey, "Only pressed keys light up"), (Press::Glow, "Pressed key glows"), (Press::Ripple, "Ripple"), (Press::Cross, "Crosshair")] { ui.radio_value(&mut c.press, v, n); }
-        let own = |f: &dyn Fn(&Zone) -> bool| c.zones.iter().any(|z| z.own && f(z));
-        let waves = matches!(c.press, Press::Ripple | Press::Cross) || c.anim == Anim::Droplets || own(&|z| matches!(z.press, Press::Ripple | Press::Cross));
-        let color = waves || c.press == Press::Glow || own(&|z| z.press == Press::Glow);
-        let timed = matches!(c.press, Press::OnlyKey | Press::Glow) || c.sleep || own(&|z| z.sleep || matches!(z.press, Press::OnlyKey | Press::Glow));
-        if color { ui.horizontal(|ui| { ui.label("Effect color"); ui.color_edit_button_srgb(&mut c.fx); }); }
-        if waves { ui.add(egui::Slider::new(&mut c.ripple_reach, 2.0..=25.0).text("ripple falloff (keys)")); }
-        ui.separator();
-        ui.checkbox(&mut c.sleep, "Keyboard dark until you type");
-        if c.sleep {
-            ui.add(egui::Slider::new(&mut c.strokes, 1..=10).text("keys to wake"));
-            ui.add(egui::Slider::new(&mut c.fade_in, 0.05..=5.0).text("fade in s"));
-        }
-        if timed {
-            ui.add(egui::Slider::new(&mut c.hold, 0.5..=30.0).text("stay on s"));
-            ui.add(egui::Slider::new(&mut c.fade_out, 0.2..=8.0).text("fade out s"));
-        }
-        ui.separator();
-        ui.label("Click keys on the left to try it.");
-    }
-
-    fn zones_tab(&mut self, ui: &mut egui::Ui) {
-        let c = &mut self.c;
-        ui.label("Without own settings, a light follows the keyboard.");
-        for (i, name) in ["Pad L", "Pad M", "Pad R", "Logo"].into_iter().enumerate() {
-            egui::CollapsingHeader::new(name).show(ui, |ui| {
-                let z = &mut c.zones[i];
-                ui.checkbox(&mut z.own, "own settings");
-                ui.add_enabled_ui(z.own, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.color_edit_button_srgb(&mut z.color);
-                        for (v, n) in [(ZoneAnim::Static, "Static"), (ZoneAnim::Breathe, "Breathing"), (ZoneAnim::Cycle, "Color cycle")] { ui.selectable_value(&mut z.anim, v, n); }
-                    });
-                    if z.anim != ZoneAnim::Static { ui.add(egui::Slider::new(&mut z.speed, 0.05..=3.0).text("speed")); }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("On any key:");
-                        for (v, n) in [(Press::Off, "Nothing"), (Press::OnlyKey, "Light up"), (Press::Glow, "Effect color"), (Press::Ripple, "Ripple"), (Press::Cross, "Crosshair")] { ui.selectable_value(&mut z.press, v, n); }
-                    });
-                    ui.checkbox(&mut z.sleep, "dark until typing");
-                });
-            });
-        }
-    }
-
-    fn setup_tab(&mut self, ui: &mut egui::Ui) {
-        let mut edit = self.tool == Tool::Layout;
-        if ui.checkbox(&mut edit, "Edit key layout").changed() { self.tool = if edit { Tool::Layout } else { Tool::Paint }; self.sel.clear(); }
         if self.tool == Tool::Layout {
             ui.label("Drag a key to move it, click it and drag an edge or corner to resize.");
             ui.label("Several keys: Ctrl+click to add or remove, or drag a box (from empty space, or with Ctrl). Drag any selected key to move them in grid steps.");
@@ -607,29 +405,69 @@ impl App {
                 }
             });
         }
-        ui.label("Drop an SVG file onto the window to replace the logo.");
-        let current = match self.c.legend { 0 => "QWERTY (US)".into(), 1 => "QWERTZ (DE/AT)".into(), h => self.installed.iter().find(|l| l.0 == h).map_or("?".into(), |l| l.1.clone()) };
-        egui::ComboBox::from_label("legends").selected_text(current).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.c.legend, 0, "QWERTY (US)");
-            ui.selectable_value(&mut self.c.legend, 1, "QWERTZ (DE/AT)");
-            for (h, n) in &self.installed { ui.selectable_value(&mut self.c.legend, *h, n); }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Reset shape:");
-            for (de, n) in [(false, "US"), (true, "Stealth 18 DE")] {
-                if ui.button(n).clicked() {
-                    self.c.use_layout(de); self.sel.clear();
-                }
-            }
-        });
         ui.separator();
-        egui::CollapsingHeader::new("Hardware tests").show(ui, |ui| {
-            for f in &self.found { ui.label(&f.info); }
-            ui.horizontal_wrapped(|ui| for (v, n) in [(Output::Red, "Red"), (Output::Green, "Green"), (Output::Blue, "Blue"), (Output::Zone, "Find bar zone"), (Output::Off, "Stop")] {
-                if ui.selectable_value(&mut self.output, v, n).clicked() { (self.light_msg, self.link) = (String::new(), None); }
+        ui.heading("Colors");
+        let c = &mut self.c;
+        ui.horizontal(|ui| { ui.selectable_value(&mut c.gradient, true, "Gradient"); ui.selectable_value(&mut c.gradient, false, "Rows"); });
+        if c.gradient {
+            for (v, max, n) in [(&mut c.angle, 90.0, "angle"), (&mut c.spread, 3.0, "spread"), (&mut c.drift, 1.0, "drift"), (&mut c.skip_from, 1.0, "skip hue from"), (&mut c.skip_width, 0.9, "skip width")] {
+                ui.add(egui::Slider::new(v, 0.0..=max).text(n));
+            }
+        }
+        ui.horizontal(|ui| for r in &mut c.rows { ui.color_edit_button_srgb(r); });
+        ui.horizontal(|ui| { ui.checkbox(&mut c.numpad_own, "Numpad has its own color"); ui.color_edit_button_srgb(&mut c.numpad); });
+        ui.separator();
+        ui.heading("Effects");
+        ui.horizontal_wrapped(|ui| for (v, n) in [(Anim::None, "Static"), (Anim::Breathe, "Breathing"), (Anim::Droplets, "Droplets")] { ui.selectable_value(&mut c.anim, v, n); });
+        ui.horizontal(|ui| {
+            ui.label("Direction");
+            let arrows = if c.split { ["⬅➡", "➡⬅", "⬆⬇", "⬇⬆"] } else { ["➡", "⬅", "⬇", "⬆"] };
+            ui.selectable_value(&mut c.dir, 0, "in place");
+            for (i, a) in arrows.iter().enumerate() { ui.selectable_value(&mut c.dir, i as u8 + 1, *a); }
+        });
+        ui.checkbox(&mut c.split, "split");
+        if c.split { ui.add(egui::Slider::new(&mut c.split_at, 0.0..=1.0).text("split position")); }
+        ui.add(egui::Slider::new(&mut c.anim_speed, 0.1..=3.0).text("speed"));
+        ui.horizontal(|ui| { ui.checkbox(&mut c.linear, "linear"); ui.checkbox(&mut c.anim_painted, "also animate painted keys"); });
+        ui.horizontal(|ui| {
+            ui.label("On key:");
+            for (v, n) in [(Press::Off, "Nothing"), (Press::OnlyKey, "Only that key"), (Press::Glow, "Glow"), (Press::Ripple, "Ripple")] { ui.selectable_value(&mut c.press, v, n); }
+        });
+        ui.horizontal(|ui| { ui.label("Effect color"); ui.color_edit_button_srgb(&mut c.fx); });
+        ui.add(egui::Slider::new(&mut c.ripple_reach, 2.0..=25.0).text("ripple falloff (keys)"));
+        ui.checkbox(&mut c.sleep, "Dark until typing");
+        ui.add(egui::Slider::new(&mut c.strokes, 1..=10).text("keystrokes to wake"));
+        ui.add(egui::Slider::new(&mut c.fade_in, 0.05..=5.0).text("fade in s"));
+        ui.add(egui::Slider::new(&mut c.hold, 0.5..=30.0).text("stay on s"));
+        ui.add(egui::Slider::new(&mut c.fade_out, 0.2..=8.0).text("fade out s"));
+        ui.separator();
+        ui.heading("Pads and logo");
+        ui.label("Without its own settings, a light follows the keyboard.");
+        for (i, name) in ["Pad L", "Pad M", "Pad R", "Logo"].into_iter().enumerate() {
+            egui::CollapsingHeader::new(name).show(ui, |ui| {
+                let z = &mut c.zones[i];
+                ui.checkbox(&mut z.own, "own settings");
+                ui.add_enabled_ui(z.own, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.color_edit_button_srgb(&mut z.color);
+                        for (v, n) in [(ZoneAnim::Static, "Static"), (ZoneAnim::Breathe, "Breathing"), (ZoneAnim::Cycle, "Color cycle")] { ui.selectable_value(&mut z.anim, v, n); }
+                    });
+                    ui.add(egui::Slider::new(&mut z.speed, 0.05..=3.0).text("speed"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("On any key:");
+                        for (v, n) in [(Press::Off, "Nothing"), (Press::OnlyKey, "Light up"), (Press::Glow, "Effect color"), (Press::Ripple, "Ripple")] { ui.selectable_value(&mut z.press, v, n); }
+                    });
+                    ui.checkbox(&mut z.sleep, "dark until typing");
+                });
             });
-            if self.output == Output::Zone { ui.add(egui::Slider::new(&mut self.zone, 0..=5).text("zone lit white")); }
-            if ui.button("Rescan").clicked() { (self.output, self.link, self.found) = (Output::Off, None, lights::scan()); }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                let r = serde_json::to_string(&self.c).map_err(|e| e.to_string()).and_then(|s| std::fs::write(file(), s).map_err(|e| e.to_string()));
+                self.status = r.map_or_else(|e| e, |_| "Saved".into());
+            }
+            ui.label(&self.status);
         });
     }
 }
@@ -637,12 +475,6 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let t = ctx.input(|i| i.time);
-        // closing with the lights on: save, and leave a windowless copy running them
-        if self.output == Output::Preview && ctx.input(|i| i.viewport().close_requested()) {
-            let saved = serde_json::to_string(&self.c).ok().and_then(|s| std::fs::write(file(), s).ok());
-            if saved.is_some() { if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).arg("--background").spawn(); } }
-            self.output = Output::Off; // only once
-        }
         while let Ok(code) = self.rx.try_recv() { self.press(code, t); }
         if t >= self.next_check { (self.steelseries, self.next_check) = (win::steelseries(), t + 2.0); }
         if !self.steelseries.is_empty() {
@@ -667,7 +499,12 @@ impl eframe::App for App {
                 Err(e) => format!("Not a usable SVG: {e}"),
             };
         }
-        self.animate(t);
+        if self.c.anim == Anim::Droplets && t >= self.next_drop && !self.c.keys.is_empty() {
+            self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5;
+            self.ripples.push((center(&self.c.keys[self.seed as usize % self.c.keys.len()]), t));
+            self.next_drop = t + 0.3 / self.c.anim_speed as f64;
+        }
+        self.ripples.retain(|r| t - r.1 < self.c.ripple_reach as f64 / 10.0);
         ctx.input_mut(|i| {
             use egui::{Key as K, Modifiers as M};
             if i.consume_key(M::COMMAND | M::SHIFT, K::Z) || i.consume_key(M::COMMAND, K::Y) { self.step = 1; }
@@ -755,12 +592,6 @@ impl eframe::App for App {
                     let (color, breathe, code) = (self.color, self.paint_breathes, self.c.keys[i].code);
                     let k = &mut self.c.keys[i];
                     match self.tool {
-                        Tool::Paint | Tool::Erase | Tool::Lock if self.c.mode == Mode::White => {}
-                        Tool::Paint | Tool::Erase if self.c.mode != Mode::Custom => {
-                            let g = &mut self.c.games[(self.c.mode == Mode::Cs2) as usize];
-                            g.retain(|x| x.0 != code);
-                            if self.tool == Tool::Paint { g.push((code, color)); }
-                        }
                         Tool::Paint => match zone(code).map(|i| &mut self.c.zones[i]).filter(|z| z.own) {
                             Some(z) => z.color = color,
                             None => { k.paint = Some(color); k.breathe = breathe; }
@@ -800,7 +631,7 @@ impl eframe::App for App {
                 if logo.is_some() { continue; }
                 let bright = 0.3 * r as f32 + 0.59 * g as f32 + 0.11 * b as f32 > 110.0;
                 painter.text(area.center(), egui::Align2::CENTER_CENTER, label(self.c.legend, k),
-                    egui::FontId::proportional((u * 0.24).round().max(1.0)), if bright { Color32::BLACK } else { Color32::WHITE });
+                    egui::FontId::proportional(u * 0.24), if bright { Color32::BLACK } else { Color32::WHITE });
             }
             if let Some(area) = area_box.filter(|_| self.marquee.is_some()) {
                 ui.painter().rect_stroke(area, 0.0, Stroke::new(1.0_f32, Color32::LIGHT_BLUE));
@@ -827,31 +658,13 @@ impl eframe::App for App {
     }
 }
 
-/// No window: the saved look, animated until the tool is opened again.
-fn background() -> ! {
-    let mut app = App::new();
-    app.output = Output::Preview;
-    let start = std::time::Instant::now();
-    loop {
-        let t = start.elapsed().as_secs_f64();
-        while let Ok(code) = app.rx.try_recv() { app.press(code, t); }
-        if t >= app.next_check { (app.steelseries, app.next_check) = (win::steelseries(), t + 2.0); }
-        if app.steelseries.is_empty() { app.animate(t); app.send_lights(t); } else { app.link = None; }
-        std::thread::sleep(std::time::Duration::from_millis(33));
-    }
-}
-
 fn main() -> eframe::Result {
-    if std::env::args().any(|a| a == "--background") { background(); }
-    // only one copy may drive the lights
-    let others = win::others();
-    let took_over = !others.is_empty();
-    win::kill(&others);
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1300.0, 700.0]).with_min_inner_size([900.0, 500.0]), vsync: false, ..Default::default() };
-    eframe::run_native("MSI RGB Tool", options, Box::new(move |cc| {
+    let alone = win::close_other_copies(); // before anything reads the settings or touches the lights
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1300.0, 700.0]).with_min_inner_size([900.0, 500.0]), ..Default::default() };
+    eframe::run_native("MSI RGB Tool", options, Box::new(|cc| {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut app = App::new();
-        if took_over || std::env::args().any(|a| a == "--on") { app.output = Output::Preview; }
+        if !alone { app.light_msg = "Another copy of this tool is running and could not be closed. End msi_rgb_tool.exe in Task Manager.".into(); }
         Ok(Box::new(app))
     }))
 }
