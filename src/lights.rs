@@ -140,14 +140,19 @@ pub fn scan() -> Vec<Found> {
 }
 
 /// A running connection. Dropping it stops the sending thread; the lights keep the last colors.
-pub struct Link { pub tx: mpsc::Sender<Frame>, pub error: Arc<Mutex<Option<String>>> }
+pub struct Link { pub tx: mpsc::Sender<Frame>, pub error: Arc<Mutex<Option<String>>>, thread: std::thread::JoinHandle<()> }
+
+impl Link {
+    /// Sends a last frame and waits until it is out.
+    pub fn finish(self, last: Frame) { let _ = self.tx.send(last); drop(self.tx); let _ = self.thread.join(); }
+}
 
 pub fn start(found: &[Found]) -> Link {
     let devices: Vec<(Kind, u16, Vec<u16>)> = found.iter().filter_map(|f| Some((f.kind?, f.pid, f.path.clone()))).collect();
     let (tx, rx) = mpsc::channel::<Frame>();
     let error = Arc::new(Mutex::new(None));
     let failed = error.clone();
-    std::thread::spawn(move || unsafe {
+    let thread = std::thread::spawn(move || unsafe {
         let fail = |text: String| if let Ok(mut e) = failed.lock() { *e = Some(text); };
         let mut open_devices = Vec::new();
         for (kind, pid, path) in devices {
@@ -186,5 +191,5 @@ pub fn start(found: &[Found]) -> Link {
         }
         for (_, _, h, _) in open_devices { CloseHandle(h); }
     });
-    Link { tx, error }
+    Link { tx, error, thread }
 }
