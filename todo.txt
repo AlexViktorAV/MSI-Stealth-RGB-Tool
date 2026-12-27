@@ -1,0 +1,1 @@
+when restarting or shutting down the pc, revert to default keyboard settings so that the animated effect just does not freeze randomly and continue with the animation when the machine boots up.
